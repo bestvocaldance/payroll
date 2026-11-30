@@ -5,5 +5,6 @@
 //   예전 주소: https://script.google.com/macros/s/AKfycbzSmlOvmSZw5UojcvhIMaDxY_woXML6oey3QI2aQxxPPhR7kcYn8l_WQVsg6yANcMq9/exec
 window.PAYROLL_CONFIG = {
   apiUrl: "https://vchztldfletlvrvhsgtv.supabase.co/functions/v1/payroll-fast",
+  scheduleUrl: "https://vchztldfletlvrvhsgtv.supabase.co/functions/v1/schedule-fast",
   anonKey: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InZjaHp0bGRmbGV0bHZydmhzZ3R2Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTM3ODU0MzIsImV4cCI6MjEwOTM2MTQzMn0.psF30JqpjQtRFsQJrZwm_alY6AlnT78U0vZBdBk6HfY"
 };
