@@ -221,6 +221,18 @@ hr.sep { border: 0; border-top: 1px solid var(--line); width: 100%; margin: 0; }
 .grouphead { margin: 8px 2px 0; font-size: 1.05rem; }
 select:disabled { opacity: .6; }
 
+/* 그날 내 수업 목록 */
+.daybox { background: var(--accent-soft); border-radius: 14px; padding: 12px; }
+.daylist { display: flex; flex-direction: column; gap: 6px; }
+.dayrow { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 52px; padding: 8px 12px; text-align: left;
+  border: 1.5px solid var(--line); border-radius: 12px; background: var(--surface); color: var(--ink); }
+.dayrow[aria-pressed="true"] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.daytime { flex: none; font-variant-numeric: tabular-nums; font-weight: 700; min-width: 3.2em; }
+.dayname { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.daytag { flex: none; font-size: .75rem; font-weight: 700; padding: 2px 8px; border-radius: 10px; white-space: nowrap; }
+.daytag.done { color: var(--ok); background: var(--ok-soft); }
+.daytag.todo { color: var(--warn); background: var(--warn-soft); }
+
 </style>
 
 </head>
@@ -508,7 +520,7 @@ var PayRules = (function () {
     });
   }
   function endSession() {
-    S.session = null; S.t = null; S.a = null; S.tab = null; store(SESSION_KEY, null);
+    S.session = null; S.t = null; S.a = null; S.tab = null; S.entryDate = null; S.tCache = null; store(SESSION_KEY, null);
     S.names = null; setTimeout(function () { loadNames(); }, 0); // 로그인 화면의 이름 목록을 새로 불러옵니다
   }
   function errText(e) { return (e && e.message) || '문제가 생겼어요.'; }
@@ -769,7 +781,7 @@ var PayRules = (function () {
 
   function lessonForm(o) {
     var f = o.form, L = o.lesson || null, admin = !!o.admin, noMoney = !!o.noMoney;
-    var st = { date: L ? L.date : f.today, typeId: L ? L.typeId : '', status: L ? L.status : '', hc: (L && L.headcount) ? L.headcount : 0, memo: L ? L.memo : '', student: L ? (L.student || '') : '', log: L ? (L.log || '') : '',
+    var st = { date: L ? L.date : ((o.dayList && S.entryDate && S.entryDate <= f.today) ? S.entryDate : f.today), typeId: L ? L.typeId : '', status: L ? L.status : '', hc: (L && L.headcount) ? L.headcount : 0, memo: L ? L.memo : '', student: L ? (L.student || '') : '', log: L ? (L.log || '') : '',
       pick: '', names: [], checked: {} };  // pick: '' 미선택 | 'direct' 직접 입력 | 'one' 한 명 | 'many' 여러 명(출석 체크)
     if (L) {
       var all0 = (L.present || []).concat(L.absent || []);
@@ -780,7 +792,15 @@ var PayRules = (function () {
     var root = h('div', { class: 'stack' });
     var dateIn = h('input', { type: 'date', value: st.date, max: admin ? null : f.today, 'aria-label': '수업한 날짜' });
     dateIn.value = st.date;
-    dateIn.addEventListener('change', function () { st.date = dateIn.value; if (st.date) loadChoices(); });
+    dateIn.addEventListener('change', function () { setDate(dateIn.value); });
+    function setDate(v) {
+      st.date = v; dateIn.value = v;
+      if (o.dayList) S.entryDate = (v && v !== f.today) ? v : null;
+      // 날짜가 바뀌면 그날 수업을 다시 골라야 하므로, 스케줄표에서 고른 학생은 비웁니다(직접 입력은 그대로).
+      if (o.dayList && (st.pick === 'one' || st.pick === 'many')) { st.pick = ''; st.student = ''; studentIn.value = ''; st.names = []; st.checked = {}; st.sel = ''; }
+      if (st.date) loadChoices(); else drawDay();
+      refresh();
+    }
 
     function groupOf(t) { return t.group || '기타'; }
     var groupNames = [];
@@ -788,12 +808,26 @@ var PayRules = (function () {
     f.types.forEach(function (t) { if (groupNames.indexOf(groupOf(t)) < 0) groupNames.push(groupOf(t)); });
     var curT0 = null; f.types.forEach(function (t) { if (t.id === st.typeId) curT0 = t; });
     st.group = curT0 ? groupOf(curT0) : (groupNames.length === 1 ? groupNames[0] : '');
+    // 수업 종류 이름 옆에 그 선생님의 금액을 같이 보여 줍니다(직원 화면에는 금액이 없습니다).
+    function typeLabel(t) {
+      if (noMoney) return t.name;
+      if (!t.rate) return t.name + ' · 급여 미설정';
+      if (t.mode === 'tiered') {
+        // 인원별 금액은 가장 적은 금액~가장 많은 금액만 보이고, 자세한 표는 고른 뒤 바로 아래에 나옵니다.
+        var vals = [];
+        (t.bandLabels || []).forEach(function (lab, i) { var v = t.rate.tiers[i]; if (v !== null && v !== undefined) vals.push(v); });
+        if (!vals.length) return t.name + ' · 급여 미설정';
+        var lo = Math.min.apply(null, vals), hi = Math.max.apply(null, vals);
+        return t.name + ' · 인원별 ' + (lo === hi ? won(lo) : won(lo) + '~' + won(hi));
+      }
+      return t.name + ' · ' + (t.rate.fixed === null || t.rate.fixed === undefined ? '급여 미설정' : won(t.rate.fixed));
+    }
     var groupSel = h('select', { 'aria-label': '과' });
     var typeSel = h('select', { 'aria-label': '수업 종류' });
     function fillTypes() {
       typeSel.textContent = '';
       typeSel.appendChild(h('option', { value: '', text: st.group ? '수업 종류를 고르세요' : '먼저 과를 고르세요' }));
-      f.types.forEach(function (t) { if (groupOf(t) === st.group) typeSel.appendChild(h('option', { value: t.id, text: t.name })); });
+      f.types.forEach(function (t) { if (groupOf(t) === st.group) typeSel.appendChild(h('option', { value: t.id, text: typeLabel(t) })); });
       typeSel.disabled = !st.group;
       typeSel.value = st.typeId;
       if (typeSel.value !== st.typeId) { st.typeId = ''; typeSel.value = ''; }
@@ -871,12 +905,13 @@ var PayRules = (function () {
       pickSel.appendChild(h('option', { value: 'direct', text: '직접 입력 (목록에 없을 때)' }));
       pickSel.value = keep;
       showPick();
+      drawDay();
     }
-    pickSel.addEventListener('change', function () {
-      var v = pickSel.value;
+    pickSel.addEventListener('change', function () { applyPick(pickSel.value); });
+    function applyPick(v) {
       showErr(err, '');
       if (v === 'cur') return;
-      st.names = []; st.checked = {};
+      st.names = []; st.checked = {}; st.sel = v.charAt(0) === 's' ? choiceKey(choices[+v.slice(1)]) : '';
       if (v === 'direct') { st.pick = 'direct'; st.student = ''; studentIn.value = ''; }
       else if (v.charAt(0) === 's') {
         var c = choices[+v.slice(1)];
@@ -886,15 +921,64 @@ var PayRules = (function () {
         var r = null; f.rosters.forEach(function (x) { if ('r' + x.id === v) r = x; });
         st.pick = 'many'; st.names = r.students.slice(); st.student = r.name; r.students.forEach(function (n) { st.checked[n] = true; });
       } else { st.pick = ''; st.student = ''; studentIn.value = ''; }
-      showPick(); refresh();
+      fillPick(); refresh();
       if (st.pick === 'direct') studentIn.focus();
-    });
+    }
     function loadChoices() {
+      schedState = 'loading'; drawDay();
+      var forDate = st.date;
+      dayLessons = null;
+      // 그날 이미 입력한 수업(입력 완료 표시용). 못 불러오면 표시만 생략합니다.
+      if (o.dayList && o.lessonsOn && forDate) o.lessonsOn(forDate).then(function (ls) { if (forDate === st.date) { dayLessons = ls || null; drawDay(); } }, function () {});
       loadSchedule().then(function (entries) {
+        if (forDate !== st.date) return;
         choices = scheduleChoices(entries, o.teacherName || '', st.date);
         schedState = choices.length ? 'ok' : 'none';
         fillPick();
       });
+    }
+    // ===== 그날 내 수업 목록: 스케줄표에 있는 그 요일 수업을 시간순으로 보여 주고, 누르면 학생이 채워집니다 =====
+    var dayBox = h('div', { class: 'stack daybox' });
+    dayBox.hidden = !o.dayList;
+    function choiceKey(c) { return c.day + '|' + c.time + '|' + c.names.join(','); }
+    function choiceLabel(c) { return c.names.length > 1 ? c.names.join(', ') : c.names[0]; }
+    // 이미 입력한 수업인지: 같은 날짜에 같은 학생으로 저장된 수업이 있는지 봅니다(예전 수업은 메모에 적힌 이름으로 봅니다).
+    var dayLessons = null;
+    function doneState(c) {
+      if (!dayLessons) return 'unknown';
+      var label = choiceLabel(c);
+      var hit = dayLessons.some(function (l) {
+        if (l.date !== st.date) return false;
+        var s0 = String(l.student || '').trim();
+        if (s0) return s0 === label;
+        return c.names.some(function (n) { return String(l.memo || '').indexOf(n) >= 0; });
+      });
+      return hit ? 'done' : 'todo';
+    }
+    function drawDay() {
+      if (!o.dayList) return;
+      dayBox.textContent = '';
+      var title = st.date ? dateLabel(st.date) + ' 내 수업' : '내 수업';
+      dayBox.appendChild(h('div', { class: 'row', style: 'justify-content:space-between;align-items:baseline' },
+        h('b', { text: title }), h('span', { class: 'tiny muted', text: '스케줄표 기준' })));
+      if (st.date && st.date !== f.today) dayBox.appendChild(h('div', { class: 'note row', style: 'justify-content:space-between;align-items:center;gap:8px' },
+        h('span', { text: '오늘이 아닌 날짜입니다.' }),
+        h('button', { class: 'linkbtn', type: 'button', onclick: function () { setDate(f.today); } }, '오늘로')));
+      if (schedState === 'loading') { dayBox.appendChild(h('p', { class: 'small muted', text: '스케줄표에서 수업을 불러오는 중…' })); return; }
+      var todays = [];
+      choices.forEach(function (c, i) { if (c.today) todays.push({ c: c, i: i }); });
+      if (!todays.length) { dayBox.appendChild(h('p', { class: 'small muted', text: '스케줄표에 이 날 수업이 없습니다. 아래 "학생" 칸에서 직접 고르거나 입력해 주세요.' })); return; }
+      var list = h('div', { class: 'daylist' });
+      todays.forEach(function (x) {
+        var ds = doneState(x.c), sel = st.sel === choiceKey(x.c);
+        list.appendChild(h('button', { class: 'dayrow', type: 'button', 'aria-pressed': sel ? 'true' : 'false',
+          onclick: function () { applyPick('s' + x.i); if (typeSel.scrollIntoView) typeSel.scrollIntoView({ block: 'center', behavior: 'smooth' }); } },
+          h('span', { class: 'daytime', text: x.c.time }),
+          h('span', { class: 'dayname', text: x.c.names.join(', ') + (x.c.names.length > 1 ? ' (' + x.c.names.length + '명)' : '') }),
+          ds === 'done' ? h('span', { class: 'daytag done', text: '입력 완료 ✓' }) : (ds === 'todo' ? h('span', { class: 'daytag todo', text: '미입력' }) : null)));
+      });
+      dayBox.appendChild(list);
+      dayBox.appendChild(h('p', { class: 'tiny muted', text: '수업을 누르면 학생이 채워집니다. 수업 종류와 결과는 직접 골라 주세요.' }));
     }
     var logCount = h('span', { class: 'tiny muted' });
     var logIn = h('textarea', { maxlength: '1000', rows: '4', placeholder: '오늘 수업한 내용을 간단히 적어 주세요.\n예) 발성 연습, 과제 곡 1절 · 다음 시간 숙제: 2절 가사 외우기', 'aria-label': '수업 일지' });
@@ -956,13 +1040,14 @@ var PayRules = (function () {
         return o.onSubmit(p).then(function (res) {
           clientId = null;
           var c = R.calcLesson(curStatus(), t.rate, t.mode === 'tiered' ? effHc() : null);
-          if (o.reset) { st.status = ''; st.hc = 0; st.memo = ''; memoIn.value = ''; st.student = ''; studentIn.value = ''; st.pick = ''; st.names = []; st.checked = {}; fillPick(); st.log = ''; logIn.value = ''; showLogCount(); refresh(); }
+          if (o.reset) { st.status = ''; st.hc = 0; st.memo = ''; memoIn.value = ''; st.student = ''; studentIn.value = ''; st.pick = ''; st.names = []; st.checked = {}; st.sel = ''; fillPick(); st.log = ''; logIn.value = ''; showLogCount(); refresh(); }
           o.onDone(res, p, c);
         });
       }).catch(function (e) { showErr(err, errText(e)); });
     });
 
     root.appendChild(field('수업한 날', dateIn));
+    root.appendChild(dayBox);
     root.appendChild(studentBox);
     fillTypes();
     root.appendChild(h('div', { class: 'stack' }, h('div', { class: 'small muted', text: '수업 종류' }),
@@ -1033,12 +1118,14 @@ var PayRules = (function () {
       h('h2', { text: '방금 한 수업 기록하기' }),
       lessonForm({
         form: d.form, reset: true, submitLabel: '저장하기', teacherName: S.session.name,
+        dayList: true, lessonsOn: function (date) { return teacherLessonsOn(d, date); },
         onSubmit: function (p) { return api('me.addLesson', p); },
         onDone: function (res, p, c) {
           var inPeriod = p.date >= d.period.start && p.date <= d.period.end;
           var msg = '저장했어요 · ' + (c.amount === null ? '급여 미설정' : won(c.amount));
           if (!inPeriod) msg += ' (다른 정산 기간에 저장됨)';
           toast(msg);
+          S.tCache = null;
           loadT(d.period.key);
         }
       })));
@@ -1048,6 +1135,23 @@ var PayRules = (function () {
       h('div', { class: 'summary' }, h('span', { class: 'big', text: won(d.totals.amount) }), h('span', { class: 'small muted', text: d.totals.count + '건 · 지급일 ' + shortDate(d.period.payDate) })),
       recent.length ? [h('hr', { class: 'sep' }), groupedLessons(recent, lessonOpts(d))] : h('p', { class: 'small muted', text: '아직 입력한 수업이 없어요.' })));
     return box;
+  }
+  // 그 날짜가 들어 있는 정산 기간의 내 수업 목록. 지금 보고 있는 기간이 아니면 그 기간을 한 번 읽어 와 기억해 둡니다.
+  function teacherLessonsOn(d, date) {
+    if (date >= d.period.start && date <= d.period.end) return Promise.resolve(d.lessons);
+    S.tCache = S.tCache || {};
+    var keys = (d.periods || []).filter(function (k) { return k !== d.period.key; });
+    function next(i) {
+      if (i >= keys.length) return Promise.resolve(null);
+      var k = keys[i], c = S.tCache[k];
+      var p = c ? Promise.resolve(c) : api('me.period', { period: k }).then(function (x) { if (S.tCache) S.tCache[k] = x; return x; });
+      return p.then(function (x) {
+        if (date >= x.period.start && date <= x.period.end) return x.lessons;
+        if (date > x.period.end) return null;
+        return next(i + 1);
+      });
+    }
+    return next(0).catch(function () { return null; });
   }
   function lessonOpts(d) {
     var disputed = {};
