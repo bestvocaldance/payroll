@@ -487,9 +487,7 @@ var PayRules = (function () {
     if (!CFG.apiUrl) return Promise.reject(Object.assign(new Error('서버 주소가 아직 연결되지 않았습니다. 원장님께 알려 주세요.'), { code: 'config' }));
     var ctl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
     var timer = setTimeout(function () { if (ctl) ctl.abort(); }, 30000);
-    var hdr = { 'Content-Type': 'text/plain;charset=utf-8' };
-    if (CFG.anonKey) { hdr['Authorization'] = 'Bearer ' + CFG.anonKey; hdr['apikey'] = CFG.anonKey; }
-    return fetch(CFG.apiUrl, { method: 'POST', headers: hdr, body: JSON.stringify(body), signal: ctl ? ctl.signal : undefined, redirect: 'follow' })
+    return fetch(CFG.apiUrl, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(body), signal: ctl ? ctl.signal : undefined, redirect: 'follow' })
       .then(function (r) { return r.json(); })
       .then(function (j) { clearTimeout(timer); return j; }, function () {
         clearTimeout(timer);
@@ -697,14 +695,90 @@ var PayRules = (function () {
   }
 
   // ===== 수업 입력 폼 (선생님·관리자 공용) =====
+  // ===== 스케줄표에서 학생 이름 가져오기 (읽기만 합니다. 실패하면 직접 입력으로 대신합니다) =====
+  var schedCache = null;
+  function loadSchedule() {
+    if (schedCache) return schedCache;
+    if (DEMO) { schedCache = Promise.resolve(DEMO.schedule || []); return schedCache; }
+    if (!CFG.scheduleUrl) { schedCache = Promise.resolve([]); return schedCache; }
+    var hdr = { 'Content-Type': 'text/plain;charset=utf-8' };
+    if (CFG.anonKey) { hdr['Authorization'] = 'Bearer ' + CFG.anonKey; hdr['apikey'] = CFG.anonKey; }
+    schedCache = fetch(CFG.scheduleUrl, { method: 'POST', headers: hdr, body: JSON.stringify({ fn: 'loadAllData', args: [] }) })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        var d = j && j.ok ? j.result : null;
+        if (typeof d === 'string') d = JSON.parse(d);
+        return (d && Array.isArray(d.schedule)) ? d.schedule : [];
+      })
+      .catch(function () { schedCache = null; return []; });
+    return schedCache;
+  }
+  var DAY_NAMES = ['일', '월', '화', '수', '목', '금', '토'];
+  function normTeacher(x) { return String(x || '').replace(/\s+/g, '').replace(/(선생님|쌤|T)$/, ''); }
+  function mondayOf(dateStr) {
+    var p = String(dateStr).split('-'), d = new Date(Date.UTC(+p[0], +p[1] - 1, +p[2]));
+    var back = (d.getUTCDay() + 6) % 7; d = new Date(d.getTime() - back * 86400000);
+    return d.getUTCFullYear() + '-' + ('0' + (d.getUTCMonth() + 1)).slice(-2) + '-' + ('0' + d.getUTCDate()).slice(-2);
+  }
+  function dayNameOf(dateStr) { var p = String(dateStr).split('-'); return DAY_NAMES[new Date(Date.UTC(+p[0], +p[1] - 1, +p[2])).getUTCDay()]; }
+  // 스케줄 카드에 적힌 글자에서 학생 이름만 뽑습니다. 예) "이승효,김하늘3:1" → [이승효, 김하늘], "노유석_성인" → [노유석]
+  function namesFromCard(raw) {
+    var t = String(raw || '').replace(/\([^)]*\)/g, ' ').replace(/\d\s*:\s*\d+/g, ' ');
+    function toks(part) {
+      return part.split(/[_\s\/]+/).filter(function (x) { return x && !/^\d+F/i.test(x) && !/^[\d.\/~-]+(건|일|분)?$/.test(x) && !/^(보강|대강)$/.test(x); });
+    }
+    // 단체반 카드(예: "6F_목요 초등 전문케이팝")는 사람 이름이 아니라 반 이름이므로 통째로 씁니다.
+    if (t.indexOf(',') < 0 && /케이팝|클래스|퍼포먼스|코레오|기본기/.test(t)) {
+      var cls = toks(t).join(' ').slice(0, 40);
+      return cls ? [cls] : [];
+    }
+    var out = [];
+    t.split(/[,，、]/).forEach(function (part) {
+      var k = toks(part), n = k.length ? k[0].replace(/(보강|대강)$/, '') : '';
+      if (n && n.length >= 2 && out.indexOf(n) < 0) out.push(n.slice(0, 20));
+    });
+    return out;
+  }
+  // 그 선생님이 그 주에 맡은 스케줄 카드들. 수업한 날의 요일이 맨 위에 옵니다.
+  function scheduleChoices(entries, teacherName, dateStr) {
+    var me = normTeacher(teacherName), wk = mondayOf(dateStr), today = dayNameOf(dateStr), seen = {}, out = [];
+    entries.forEach(function (e) {
+      if (!e || !e.studentName) return;
+      var mine = String(e.teacherName || '').split(/[\/,]/).some(function (x) { return normTeacher(x) === me; });
+      if (!mine) return;
+      var one = e.oneTime === true || e.oneTime === 'true';
+      if (one && e.createdWeek && e.createdWeek !== wk) return;
+      if (!one && e.startWeek && wk < e.startWeek) return;
+      if (e.endWeek && wk >= e.endWeek) return;
+      var names = namesFromCard(e.studentName);
+      if (!names.length) return;
+      var key = e.day + '|' + e.time + '|' + names.join(',');
+      if (seen[key]) return; seen[key] = true;
+      out.push({ day: String(e.day || ''), time: String(e.time || ''), raw: String(e.studentName), names: names, today: e.day === today });
+    });
+    var order = { '월': 1, '화': 2, '수': 3, '목': 4, '금': 5, '토': 6, '일': 7 };
+    out.sort(function (a, b) {
+      if (a.today !== b.today) return a.today ? -1 : 1;
+      if (a.day !== b.day) return (order[a.day] || 9) - (order[b.day] || 9);
+      return a.time < b.time ? -1 : a.time > b.time ? 1 : 0;
+    });
+    return out;
+  }
+
   function lessonForm(o) {
     var f = o.form, L = o.lesson || null, admin = !!o.admin, noMoney = !!o.noMoney;
-    var st = { date: L ? L.date : f.today, typeId: L ? L.typeId : '', status: L ? L.status : '', hc: (L && L.headcount) ? L.headcount : 0, memo: L ? L.memo : '' };
+    var st = { date: L ? L.date : f.today, typeId: L ? L.typeId : '', status: L ? L.status : '', hc: (L && L.headcount) ? L.headcount : 0, memo: L ? L.memo : '', student: L ? (L.student || '') : '', log: L ? (L.log || '') : '',
+      pick: '', names: [], checked: {} };  // pick: '' 미선택 | 'direct' 직접 입력 | 'one' 한 명 | 'many' 여러 명(출석 체크)
+    if (L) {
+      var all0 = (L.present || []).concat(L.absent || []);
+      if (all0.length >= 2 || (L.absent || []).length) { st.pick = 'many'; st.names = all0; (L.present || []).forEach(function (n) { st.checked[n] = true; }); }
+      else st.pick = 'direct';
+    }
     var clientId = null;
     var root = h('div', { class: 'stack' });
     var dateIn = h('input', { type: 'date', value: st.date, max: admin ? null : f.today, 'aria-label': '수업한 날짜' });
     dateIn.value = st.date;
-    dateIn.addEventListener('change', function () { st.date = dateIn.value; });
+    dateIn.addEventListener('change', function () { st.date = dateIn.value; if (st.date) loadChoices(); });
 
     function groupOf(t) { return t.group || '기타'; }
     var groupNames = [];
@@ -744,15 +818,103 @@ var PayRules = (function () {
     var memoIn = h('input', { type: 'text', maxlength: '100', placeholder: '필요할 때만 적어 주세요', 'aria-label': '메모' });
     memoIn.value = st.memo;
     memoIn.addEventListener('input', function () { st.memo = memoIn.value; });
+    var studentIn = h('input', { type: 'text', maxlength: '40', placeholder: '예) 홍길동 · 그룹 수업은 반 이름', 'aria-label': '학생 이름', autocomplete: 'off' });
+    studentIn.value = st.student;
+    studentIn.addEventListener('input', function () { st.student = studentIn.value; if (st.student.trim()) showErr(err, ''); });
+    var pickSel = h('select', { 'aria-label': '학생 또는 반 고르기' });
+    var pickNote = h('p', { class: 'tiny muted' });
+    var attendBox = h('div', { class: 'stack' });
+    var studentBox = h('div', { class: 'stack' }, h('div', { class: 'small muted', text: '학생' }), pickSel, pickNote, studentIn, attendBox);
+    var choices = [], schedState = 'loading';
+    function presentList() { return st.names.filter(function (n) { return st.checked[n]; }); }
+    function absentList() { return st.names.filter(function (n) { return !st.checked[n]; }); }
+    function drawAttend() {
+      attendBox.textContent = '';
+      if (st.pick !== 'many') { attendBox.hidden = true; return; }
+      attendBox.hidden = false;
+      attendBox.appendChild(h('div', { class: 'row', style: 'justify-content:space-between' },
+        h('span', { class: 'small muted', text: '온 학생을 눌러서 체크해 주세요' }),
+        h('b', { class: 'small', 'aria-live': 'polite', text: '출석 ' + presentList().length + '명 / 전체 ' + st.names.length + '명' })));
+      attendBox.appendChild(h('div', { class: 'row', style: 'flex-wrap:wrap;gap:8px' }, st.names.map(function (n) {
+        return h('button', { class: 'chip', type: 'button', 'aria-pressed': st.checked[n] ? 'true' : 'false', 'aria-label': n + (st.checked[n] ? ' 출석' : ' 결석'),
+          onclick: function () { st.checked[n] = !st.checked[n]; drawAttend(); refresh(); } }, (st.checked[n] ? '✓ ' : '') + n);
+      })));
+      attendBox.appendChild(h('div', { class: 'row', style: 'gap:8px' },
+        h('button', { class: 'linkbtn', type: 'button', onclick: function () { st.names.forEach(function (n) { st.checked[n] = true; }); drawAttend(); refresh(); } }, '모두 출석'),
+        h('button', { class: 'linkbtn', type: 'button', onclick: function () { st.checked = {}; drawAttend(); refresh(); } }, '모두 해제')));
+    }
+    function showPick() {
+      studentIn.hidden = !(st.pick === 'direct' || st.pick === 'one');
+      pickNote.textContent = schedState === 'loading' ? '스케줄표에서 학생을 불러오는 중…'
+        : (schedState === 'none' && !(f.rosters || []).length ? '스케줄표에서 이 선생님 수업을 찾지 못했습니다. [직접 입력]으로 적어 주세요.' : '');
+      pickNote.hidden = !pickNote.textContent;
+      drawAttend();
+    }
+    function fillPick() {
+      var keep = st.pick === 'many' || st.pick === 'one' ? 'cur' : (st.pick === 'direct' ? 'direct' : '');
+      pickSel.textContent = '';
+      pickSel.appendChild(h('option', { value: '', text: '학생(또는 반)을 고르세요' }));
+      if (keep === 'cur') pickSel.appendChild(h('option', { value: 'cur', text: '선택됨: ' + (st.pick === 'many' ? (st.student || st.names.join(', ')) : st.student) }));
+      var todayG = h('optgroup', { label: dayNameOf(st.date) + '요일 수업 (스케줄표)' }), otherG = h('optgroup', { label: '다른 요일 수업 (스케줄표)' });
+      choices.forEach(function (c, i) {
+        (c.today ? todayG : otherG).appendChild(h('option', { value: 's' + i, text: c.day + ' ' + c.time + ' · ' + c.names.join(', ') + (c.names.length > 1 ? ' (' + c.names.length + '명)' : '') }));
+      });
+      if (todayG.childNodes.length) pickSel.appendChild(todayG);
+      if ((f.rosters || []).length) {
+        var rg = h('optgroup', { label: '반 명단' });
+        f.rosters.forEach(function (r) { rg.appendChild(h('option', { value: 'r' + r.id, text: r.name + ' (' + r.students.length + '명)' })); });
+        pickSel.appendChild(rg);
+      }
+      if (otherG.childNodes.length) pickSel.appendChild(otherG);
+      pickSel.appendChild(h('option', { value: 'direct', text: '직접 입력 (목록에 없을 때)' }));
+      pickSel.value = keep;
+      showPick();
+    }
+    pickSel.addEventListener('change', function () {
+      var v = pickSel.value;
+      showErr(err, '');
+      if (v === 'cur') return;
+      st.names = []; st.checked = {};
+      if (v === 'direct') { st.pick = 'direct'; st.student = ''; studentIn.value = ''; }
+      else if (v.charAt(0) === 's') {
+        var c = choices[+v.slice(1)];
+        if (c.names.length > 1) { st.pick = 'many'; st.names = c.names.slice(); st.student = c.names.join(', '); c.names.forEach(function (n) { st.checked[n] = true; }); }
+        else { st.pick = 'one'; st.student = c.names[0]; studentIn.value = st.student; }
+      } else if (v.charAt(0) === 'r') {
+        var r = null; f.rosters.forEach(function (x) { if ('r' + x.id === v) r = x; });
+        st.pick = 'many'; st.names = r.students.slice(); st.student = r.name; r.students.forEach(function (n) { st.checked[n] = true; });
+      } else { st.pick = ''; st.student = ''; studentIn.value = ''; }
+      showPick(); refresh();
+      if (st.pick === 'direct') studentIn.focus();
+    });
+    function loadChoices() {
+      loadSchedule().then(function (entries) {
+        choices = scheduleChoices(entries, o.teacherName || '', st.date);
+        schedState = choices.length ? 'ok' : 'none';
+        fillPick();
+      });
+    }
+    var logCount = h('span', { class: 'tiny muted' });
+    var logIn = h('textarea', { maxlength: '1000', rows: '4', placeholder: '오늘 수업한 내용을 간단히 적어 주세요.\n예) 발성 연습, 과제 곡 1절 · 다음 시간 숙제: 2절 가사 외우기', 'aria-label': '수업 일지' });
+    logIn.value = st.log;
+    function showLogCount() { logCount.textContent = st.log.length ? st.log.length + ' / 1000자' : ''; }
+    logIn.addEventListener('input', function () { st.log = logIn.value; showLogCount(); });
+    showLogCount();
     var err = errBox();
     var save = h('button', { class: 'btn primary block', type: 'button' }, o.submitLabel || '저장하기');
 
     function curType() { var r = null; f.types.forEach(function (t) { if (t.id === st.typeId) r = t; }); return r; }
     function curStatus() { var r = null; f.statuses.forEach(function (s) { if (s.name === st.status) r = s; }); return r; }
+    // 출석 체크를 쓰는 수업은 체크한 학생 수가 출석 인원입니다. 아무도 안 온 결강은 명단 인원 기준으로 계산합니다.
+    function effHc() {
+      if (st.pick !== 'many') return st.hc;
+      var n = presentList().length;
+      return n ? n : ((st.status && st.status !== '진행' && st.status !== '보강수업') ? st.names.length : 0);
+    }
     function refresh() {
       var t = curType(), s = curStatus();
       statusBtns.forEach(function (b, i) { b.setAttribute('aria-pressed', f.statuses[i].name === st.status ? 'true' : 'false'); });
-      hcBox.hidden = !(t && t.mode === 'tiered');
+      hcBox.hidden = !(t && t.mode === 'tiered') || st.pick === 'many';
       bandInfo.textContent = '';
       if (t && t.mode === 'tiered' && t.rate) {
         var parts = [];
@@ -766,9 +928,9 @@ var PayRules = (function () {
       amountEl.className = 'amount empty';
       if (noMoney) { amountEl.hidden = true; return; }
       if (!t || !s) { amountEl.textContent = ''; amountEl.appendChild(h('strong', { text: '수업 종류와 결과를 고르면 금액이 바로 보여요' })); return; }
-      var c = R.calcLesson(s, t.rate, t.mode === 'tiered' ? st.hc : null);
+      var c = R.calcLesson(s, t.rate, t.mode === 'tiered' ? effHc() : null);
       amountEl.textContent = '';
-      if (c.reason === 'need_headcount') { amountEl.className = 'amount empty'; amountEl.appendChild(h('strong', { text: '출석 인원을 입력하면 금액이 보여요' })); }
+      if (c.reason === 'need_headcount') { amountEl.className = 'amount empty'; amountEl.appendChild(h('strong', { text: st.pick === 'many' ? '온 학생을 체크하면 금액이 보여요' : '출석 인원을 입력하면 금액이 보여요' })); }
       else if (c.reason === 'no_rate') { amountEl.className = 'amount warnbox'; amountEl.appendChild(h('small', { text: '이번 수업 금액' })); amountEl.appendChild(h('strong', { text: '급여 미설정 — 원장님이 수업별 급여를 넣으면 자동으로 채워져요' })); }
       else { amountEl.className = 'amount'; amountEl.appendChild(h('small', { text: c.pay ? '이번 수업 금액' : '이번 수업 금액 (지급 없음)' })); amountEl.appendChild(h('strong', { text: won(c.amount) })); }
     }
@@ -778,22 +940,28 @@ var PayRules = (function () {
       var t = curType();
       if (!st.date) return showErr(err, '날짜를 선택해 주세요.');
       if (!t) return showErr(err, '수업 종류를 선택해 주세요.');
-      if (t.mode === 'tiered' && !(st.hc >= 1)) return showErr(err, '출석 인원을 입력해 주세요.');
+      if (!st.pick) { pickSel.focus(); return showErr(err, '학생(또는 반)을 골라 주세요.'); }
+      if (st.pick !== 'many' && !st.student.trim()) { studentIn.focus(); return showErr(err, '학생 이름을 적어 주세요.'); }
       if (!st.status) return showErr(err, '수업 결과를 선택해 주세요.');
-      var p = { date: st.date, typeId: st.typeId, status: st.status, memo: st.memo };
-      if (t.mode === 'tiered') p.headcount = st.hc;
+      var many = st.pick === 'many', pres = many ? presentList() : [];
+      if (many && !pres.length && (st.status === '진행' || st.status === '보강수업')) return showErr(err, '온 학생을 한 명 이상 체크해 주세요.');
+      if (t.mode === 'tiered' && !(effHc() >= 1)) return showErr(err, many ? '온 학생을 체크해 주세요.' : '출석 인원을 입력해 주세요.');
+      var p = { date: st.date, typeId: st.typeId, status: st.status, memo: st.memo, student: st.student.trim(), log: st.log };
+      if (many) { p.present = pres; p.absent = absentList(); }
+      if (t.mode === 'tiered') p.headcount = effHc();
       if (L) p.recordId = L.recordId; else { if (!clientId) clientId = uid(); p.clientId = clientId; }
       busyBtn(save, function () {
         return o.onSubmit(p).then(function (res) {
           clientId = null;
-          var c = R.calcLesson(curStatus(), t.rate, t.mode === 'tiered' ? st.hc : null);
-          if (o.reset) { st.status = ''; st.hc = 0; st.memo = ''; memoIn.value = ''; refresh(); }
+          var c = R.calcLesson(curStatus(), t.rate, t.mode === 'tiered' ? effHc() : null);
+          if (o.reset) { st.status = ''; st.hc = 0; st.memo = ''; memoIn.value = ''; st.student = ''; studentIn.value = ''; st.pick = ''; st.names = []; st.checked = {}; fillPick(); st.log = ''; logIn.value = ''; showLogCount(); refresh(); }
           o.onDone(res, p, c);
         });
       }).catch(function (e) { showErr(err, errText(e)); });
     });
 
     root.appendChild(field('수업한 날', dateIn));
+    root.appendChild(studentBox);
     fillTypes();
     root.appendChild(h('div', { class: 'stack' }, h('div', { class: 'small muted', text: '수업 종류' }),
       groupNames.length > 1 ? groupSel : null, typeSel));
@@ -801,9 +969,11 @@ var PayRules = (function () {
     root.appendChild(bandInfo);
     root.appendChild(h('div', { class: 'stack' }, h('div', { class: 'small muted', text: '수업 결과' }), h('div', { class: 'statuses' }, statusBtns), noteEl));
     root.appendChild(amountEl);
-    root.appendChild(field('메모 (선택)', memoIn));
+    root.appendChild(h('div', { class: 'stack' }, h('div', { class: 'row', style: 'justify-content:space-between' }, h('span', { class: 'small muted', text: '수업 일지 (그날 수업 내용)' }), logCount), logIn));
+    root.appendChild(field('메모 (선택) · 결강 사유 등', memoIn));
     root.appendChild(err);
     root.appendChild(save);
+    fillPick(); loadChoices();
     refresh();
     return root;
   }
@@ -828,8 +998,8 @@ var PayRules = (function () {
     var title = l.typeName + (l.headcount ? ' · ' + l.headcount + '명' : '');
     return h('button', { class: 'item', type: 'button', onclick: function () { opts.onTap(l); } },
       h('div', { class: 'main' },
-        h('b', { text: (opts.showName ? l.name + ' · ' : '') + title }),
-        h('span', { class: 'tiny muted' }, tags, l.statusLabel, l.memo ? ' · ' + l.memo : '')),
+        h('b', { text: (opts.showName ? l.name + ' · ' : '') + (l.student ? l.student + ' · ' : '') + title }),
+        h('span', { class: 'tiny muted' }, tags, l.statusLabel, l.memo ? ' · ' + l.memo : '', attendShort(l), l.log ? ' · 일지 ✓' : (opts.showLogMissing && l.status === '진행' ? ' · 일지 없음' : ''))),
       opts.noMoney ? null : h('span', { class: amtCls, text: l.amount === null ? '급여 미설정' : (l.amount === 0 ? '0원' : won(l.amount)) }));
   }
   function groupedLessons(list, opts) {
@@ -860,7 +1030,7 @@ var PayRules = (function () {
     box.appendChild(h('div', { class: 'card stack' },
       h('h2', { text: '방금 한 수업 기록하기' }),
       lessonForm({
-        form: d.form, reset: true, submitLabel: '저장하기',
+        form: d.form, reset: true, submitLabel: '저장하기', teacherName: S.session.name,
         onSubmit: function (p) { return api('me.addLesson', p); },
         onDone: function (res, p, c) {
           var inPeriod = p.date >= d.period.start && p.date <= d.period.end;
@@ -930,11 +1100,31 @@ var PayRules = (function () {
     return box;
   }
 
+  function attendShort(l) {
+    var p = (l.present || []).length, a = (l.absent || []).length;
+    return (p + a) ? ' · 출석 ' + p + '/' + (p + a) : '';
+  }
+  // 누가 왔고 누가 안 왔는지
+  function attendBlock(l) {
+    var p = l.present || [], a = l.absent || [];
+    if (!p.length && !a.length) return null;
+    return h('div', { class: 'stack', style: 'gap:4px' },
+      h('span', { class: 'small' }, h('b', { text: '출석 ' + p.length + '명' }), p.length ? ' · ' + p.join(', ') : ''),
+      a.length ? h('span', { class: 'small' }, h('b', { class: 'bad', style: 'color:var(--bad)', text: '결석 ' + a.length + '명' }), ' · ' + a.join(', ')) : null);
+  }
+  // 수업 일지 보기(줄바꿈 그대로)
+  function logBlock(l) {
+    if (!l.log) return h('span', { class: 'tiny muted', text: '수업 일지: 아직 적지 않았습니다.' });
+    return h('div', { class: 'stack', style: 'gap:4px' }, h('span', { class: 'tiny muted', text: '수업 일지' }),
+      h('p', { class: 'small', style: 'white-space:pre-wrap;margin:0', text: l.log }));
+  }
   function teacherLessonSheet(l) {
     var d = S.t, body = h('div', { class: 'stack' }), sh;
     body.appendChild(h('div', { class: 'card flat stack' },
-      h('b', { text: dateLabel(l.date) + ' · ' + l.typeName + (l.headcount ? ' · ' + l.headcount + '명' : '') }),
+      h('b', { text: dateLabel(l.date) + ' · ' + (l.student ? l.student + ' · ' : '') + l.typeName + (l.headcount ? ' · ' + l.headcount + '명' : '') }),
       h('span', { class: 'small muted', text: l.statusLabel + (l.memo ? ' · ' + l.memo : '') }),
+      attendBlock(l),
+      logBlock(l),
       h('b', { class: 'num', text: l.amount === null ? '급여 미설정' : won(l.amount) })));
     if (!l.frozen) {
       body.appendChild(h('button', { class: 'btn block', type: 'button', onclick: function () { sh.close(); teacherEditSheet(l); } }, '수정하기'));
@@ -961,7 +1151,7 @@ var PayRules = (function () {
   function teacherEditSheet(l) {
     var d = S.t, sh;
     var form = lessonForm({
-      form: d.form, lesson: l, submitLabel: '수정 저장',
+      form: d.form, lesson: l, submitLabel: '수정 저장', teacherName: S.session.name,
       onSubmit: function (p) { return api('me.editLesson', p); },
       onDone: function () { sh.close(); toast('수정했어요.'); loadT(d.period.key); }
     });
@@ -996,10 +1186,71 @@ var PayRules = (function () {
     else if (tab === 'teachers') p = api('admin.teachers').then(function (d) { a.accounts = d.accounts; a.groups = d.groups; });
     else if (tab === 'rates') p = api('admin.rates').then(function (d) { a.rates = d; });
     else if (tab === 'settings') p = api('admin.settings').then(function (d) { a.settings = d.settings; });
+    else if (tab === 'rosters') p = api('admin.rosters').then(function (d) { a.rosters = d; });
     else p = Promise.resolve();
     // 이의 배지는 어느 탭에서든 최신으로 유지
     var badge = (tab === 'disputes') ? Promise.resolve() : api('admin.disputes', {}).then(function (d) { a.openCount = d.disputes.length; }, function () {});
     return Promise.all([p, badge]).then(function () { render(); }, function (e) { a.err = errText(e); render(); });
+  }
+  // ===== 반 명단: 단체반 학생 이름을 넣어 두면 선생님 수업 입력 화면에 출석 체크로 나옵니다 =====
+  function splitNames(text) {
+    var out = [];
+    String(text || '').split(/[\n,，、]+/).forEach(function (x) { x = x.replace(/\s+/g, ' ').trim(); if (x && out.indexOf(x) < 0) out.push(x); });
+    return out;
+  }
+  function rosterSheet(r) {
+    var d = S.a.rosters, sh;
+    var name = h('input', { type: 'text', maxlength: '40', placeholder: '예) 6F 걸스 케이팝', 'aria-label': '반 이름', autocomplete: 'off' });
+    name.value = r ? r.name : '';
+    var teacher = h('select', { 'aria-label': '담당 선생님' }, h('option', { value: '', text: '담당 선생님을 고르세요' }),
+      d.teachers.map(function (t) { return h('option', { value: t.id, text: t.name }); }));
+    teacher.value = r ? r.acctId : '';
+    var names = h('textarea', { rows: '8', 'aria-label': '학생 이름', placeholder: '한 줄에 한 명씩 적어 주세요.\n한지우\n도하린\n민서율' });
+    names.value = r ? r.students.join('\n') : '';
+    var count = h('span', { class: 'tiny muted' });
+    function showCount() { count.textContent = splitNames(names.value).length + '명'; }
+    names.addEventListener('input', showCount); showCount();
+    var err = errBox(), save = h('button', { class: 'btn primary block', type: 'button' }, '저장하기');
+    save.addEventListener('click', function () {
+      showErr(err, '');
+      var list = splitNames(names.value);
+      if (!name.value.trim()) return showErr(err, '반 이름을 적어 주세요.');
+      if (!teacher.value) return showErr(err, '담당 선생님을 골라 주세요.');
+      if (!list.length) return showErr(err, '학생 이름을 한 명 이상 적어 주세요.');
+      busyBtn(save, function () {
+        var p = { name: name.value.trim(), acctId: teacher.value, students: list };
+        if (r) p.id = r.id;
+        return api('admin.saveRoster', p).then(function () { sh.close(); toast('저장했어요.'); loadAdmin(); });
+      }).catch(function (e) { showErr(err, errText(e)); });
+    });
+    sh = openSheet(r ? '반 명단 고치기' : '반 추가', h('div', { class: 'stack' }, field('반 이름', name), field('담당 선생님', teacher),
+      h('div', { class: 'stack' }, h('div', { class: 'row', style: 'justify-content:space-between' }, h('span', { class: 'small muted', text: '학생 이름 (한 줄에 한 명)' }), count), names),
+      h('p', { class: 'tiny muted', text: '학생이 그만두면 그 줄을 지우고, 새로 오면 한 줄 추가한 뒤 저장하면 됩니다.' }), err, save));
+  }
+  function rosterDeleteSheet(r) {
+    var sh, err = errBox(), del = h('button', { class: 'btn danger block', type: 'button' }, '이 반 지우기');
+    del.addEventListener('click', function () {
+      busyBtn(del, function () { return api('admin.deleteRoster', { id: r.id }).then(function () { sh.close(); toast('지웠어요.'); loadAdmin(); }); })
+        .catch(function (e) { showErr(err, errText(e)); });
+    });
+    sh = openSheet('반 지우기', h('div', { class: 'stack' },
+      h('p', { text: r.name + ' (' + r.teacher + ' 선생님 · ' + r.students.length + '명) 반 명단을 지웁니다. 이미 입력된 수업의 출석 기록은 그대로 남습니다.' }), err, del));
+  }
+  function adminRosters() {
+    var d = S.a.rosters, box = h('div', { class: 'stack' });
+    box.appendChild(h('div', { class: 'card stack' }, h('h2', { text: '반 명단' }),
+      h('p', { class: 'small muted', text: '단체반(댄스반 등)의 학생 이름을 넣어 두면, 담당 선생님이 수업을 입력할 때 그 이름들이 나와서 온 학생만 체크합니다. 1:1과 3:1 수업은 스케줄표에서 자동으로 가져오므로 넣지 않아도 됩니다.' }),
+      h('button', { class: 'btn primary block', type: 'button', onclick: function () { rosterSheet(null); } }, '+ 반 추가')));
+    if (!d.rosters.length) box.appendChild(h('div', { class: 'card muted', text: '아직 등록된 반이 없습니다.' }));
+    d.rosters.forEach(function (r) {
+      box.appendChild(h('div', { class: 'card stack' },
+        h('div', { class: 'row', style: 'justify-content:space-between;align-items:baseline' }, h('b', { text: r.name }), h('span', { class: 'small muted', text: r.teacher + ' 선생님 · ' + r.students.length + '명' })),
+        h('p', { class: 'small', style: 'margin:0', text: r.students.join(', ') }),
+        h('div', { class: 'row', style: 'gap:8px' },
+          h('button', { class: 'btn small', type: 'button', 'aria-label': r.name + ' 명단 고치기', onclick: function () { rosterSheet(r); } }, '명단 고치기'),
+          h('button', { class: 'btn small', type: 'button', 'aria-label': r.name + ' 지우기', onclick: function () { rosterDeleteSheet(r); } }, '지우기'))));
+    });
+    return box;
   }
   function goAdmin(tab, extra) {
     var a = S.a;
@@ -1011,12 +1262,12 @@ var PayRules = (function () {
     var a = S.a || (S.a = {}), wrap = h('div', { class: 'stack' });
     var staff = isStaff();
     // 직원 관리자는 수업 현황과 이의만 봅니다(다른 탭은 서버에서도 막혀 있습니다).
-    if (staff && ['overview', 'detail', 'disputes'].indexOf(S.tab) < 0) S.tab = 'overview';
+    if (staff && ['overview', 'detail', 'disputes', 'rosters'].indexOf(S.tab) < 0) S.tab = 'overview';
     wrap.appendChild(header(staff ? '수업 확인' : '정산·선생님 관리'));
     add(wrap, demoBanner());
     var cur = S.tab === 'detail' ? 'overview' : S.tab;
-    wrap.appendChild(tabsBar(staff ? [['overview', '수업 현황'], ['disputes', '이의', a.openCount || 0]]
-      : [['overview', '정산'], ['disputes', '이의', a.openCount || 0], ['teachers', '선생님'], ['rates', '수업별 급여'], ['settings', '설정']], cur, function (t) { goAdmin(t); }));
+    wrap.appendChild(tabsBar(staff ? [['overview', '수업 현황'], ['disputes', '이의', a.openCount || 0], ['rosters', '반 명단']]
+      : [['overview', '정산'], ['disputes', '이의', a.openCount || 0], ['rosters', '반 명단'], ['teachers', '선생님'], ['rates', '수업별 급여'], ['settings', '설정']], cur, function (t) { goAdmin(t); }));
     if (a.err) {
       wrap.appendChild(h('div', { class: 'err', text: a.err }));
       wrap.appendChild(h('button', { class: 'btn block', type: 'button', onclick: function () { loadAdmin(); } }, '다시 불러오기'));
@@ -1029,6 +1280,7 @@ var PayRules = (function () {
     else if (S.tab === 'teachers') body = a.accounts ? adminTeachers() : null;
     else if (S.tab === 'rates') body = a.rates ? adminRates() : null;
     else if (S.tab === 'settings') body = a.settings ? adminSettings() : null;
+    else if (S.tab === 'rosters') body = a.rosters ? adminRosters() : null;
     wrap.appendChild(body || loadingBox());
     return wrap;
   }
@@ -1186,14 +1438,14 @@ var PayRules = (function () {
       } }, '확인필요 ' + pending.length + '건 모두 확인'));
     }
     box.appendChild(tools);
-    if (d.lessons.length) box.appendChild(h('div', { class: 'card' }, groupedLessons(d.lessons, { showReview: true, showVerified: true, noMoney: staff, onTap: function (l) { adminLessonSheet(l, d); } })));
+    if (d.lessons.length) box.appendChild(h('div', { class: 'card' }, groupedLessons(d.lessons, { showReview: true, showVerified: true, showLogMissing: true, noMoney: staff, onTap: function (l) { adminLessonSheet(l, d); } })));
     else box.appendChild(h('div', { class: 'card muted', text: '이 기간에 입력된 수업이 없습니다.' }));
     return box;
   }
   function addForTeacherSheet(d) {
     var sh;
     var form = lessonForm({
-      form: d.form, admin: true, reset: true, submitLabel: '저장하기', noMoney: isStaff(),
+      form: d.form, admin: true, reset: true, submitLabel: '저장하기', noMoney: isStaff(), teacherName: d.teacher.name,
       onSubmit: function (p) { p.acctId = d.teacher.id; return api('admin.addLesson', p); },
       onDone: function (res, p, c) { toast(isStaff() ? '저장했어요.' : '저장했어요 · ' + (c.amount === null ? '급여 미설정' : won(c.amount))); loadAdmin(); }
     });
@@ -1202,8 +1454,10 @@ var PayRules = (function () {
   function adminLessonSheet(l, d) {
     var body = h('div', { class: 'stack' }), sh;
     body.appendChild(h('div', { class: 'card flat stack' },
-      h('b', { text: dateLabel(l.date) + ' · ' + l.typeName + (l.headcount ? ' · ' + l.headcount + '명' : '') }),
+      h('b', { text: dateLabel(l.date) + ' · ' + (l.student ? l.student + ' · ' : '') + l.typeName + (l.headcount ? ' · ' + l.headcount + '명' : '') }),
       h('span', { class: 'small muted', text: l.statusLabel + (l.memo ? ' · ' + l.memo : '') }),
+      attendBlock(l),
+      logBlock(l),
       isStaff() ? null : h('b', { class: 'num', text: l.amount === null ? '급여 미설정' : won(l.amount) })));
     if (!l.frozen) {
       if (l.needsReview) {
@@ -1219,7 +1473,7 @@ var PayRules = (function () {
   function adminEditSheet(l, d) {
     var sh;
     var form = lessonForm({
-      form: d.form, lesson: l, admin: true, submitLabel: '수정 저장', noMoney: isStaff(),
+      form: d.form, lesson: l, admin: true, submitLabel: '수정 저장', noMoney: isStaff(), teacherName: d.teacher.name,
       onSubmit: function (p) { return api('admin.editLesson', p); },
       onDone: function () { sh.close(); toast('수정했어요.'); loadAdmin(); }
     });
