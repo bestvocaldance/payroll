@@ -233,6 +233,10 @@ select:disabled { opacity: .6; }
 .daytag.done { color: var(--ok); background: var(--ok-soft); }
 .daytag.todo { color: var(--warn); background: var(--warn-soft); }
 
+/* 밀린 수업 안내 */
+.backlog { border: 1.5px solid var(--warn); background: var(--warn-soft); }
+.backlog .dayrow { background: var(--surface); }
+
 </style>
 
 </head>
@@ -1032,6 +1036,18 @@ var PayRules = (function () {
       var many = st.pick === 'many', pres = many ? presentList() : [];
       if (many && !pres.length && (st.status === '진행' || st.status === '보강수업')) return showErr(err, '온 학생을 한 명 이상 체크해 주세요.');
       if (t.mode === 'tiered' && !(effHc() >= 1)) return showErr(err, many ? '온 학생을 체크해 주세요.' : '출석 인원을 입력해 주세요.');
+      if (o.dayList) {
+        var warns = [], stu = st.student.trim();
+        if (dayLessons && dayLessons.some(function (l) { return l.date === st.date && String(l.student || '').trim() === stu; }))
+          warns.push(dateLabel(st.date) + '에 ' + stu + ' 수업이 이미 입력되어 있습니다. 같은 수업을 두 번 넣는 것이 아닌지 확인해 주세요.');
+        var picked = null; choices.forEach(function (c) { if (st.sel && choiceKey(c) === st.sel) picked = c; });
+        if (picked && !picked.today) warns.push(stu + ' 수업은 스케줄표에서 ' + picked.day + '요일 수업입니다. ' + dateLabel(st.date) + '에 한 보강·변경 수업이 맞는지 확인해 주세요.');
+        var ackKey = st.date + '|' + stu + '|' + st.typeId + '|' + st.status;
+        if (warns.length && st.ack !== ackKey) {
+          st.ack = ackKey;
+          return showErr(err, warns.join(' ') + ' 맞으면 [' + (o.submitLabel || '저장하기') + ']를 한 번 더 눌러 주세요.');
+        }
+      }
       var p = { date: st.date, typeId: st.typeId, status: st.status, memo: st.memo, student: st.student.trim(), log: st.log };
       if (many) { p.present = pres; p.absent = absentList(); }
       if (t.mode === 'tiered') p.headcount = effHc();
@@ -1040,7 +1056,7 @@ var PayRules = (function () {
         return o.onSubmit(p).then(function (res) {
           clientId = null;
           var c = R.calcLesson(curStatus(), t.rate, t.mode === 'tiered' ? effHc() : null);
-          if (o.reset) { st.status = ''; st.hc = 0; st.memo = ''; memoIn.value = ''; st.student = ''; studentIn.value = ''; st.pick = ''; st.names = []; st.checked = {}; st.sel = ''; fillPick(); st.log = ''; logIn.value = ''; showLogCount(); refresh(); }
+          if (o.reset) { st.status = ''; st.hc = 0; st.memo = ''; memoIn.value = ''; st.student = ''; studentIn.value = ''; st.pick = ''; st.names = []; st.checked = {}; st.sel = ''; st.ack = ''; fillPick(); st.log = ''; logIn.value = ''; showLogCount(); refresh(); }
           o.onDone(res, p, c);
         });
       }).catch(function (e) { showErr(err, errText(e)); });
@@ -1075,8 +1091,33 @@ var PayRules = (function () {
     if (!S.session) return;
     if (isMgr()) loadAdmin(); else loadT();
   }
+  function addDays(s, n) {
+    var p = String(s).split('-'), d = new Date(Date.UTC(+p[0], +p[1] - 1, +p[2]) + n * 86400000);
+    return d.getUTCFullYear() + '-' + ('0' + (d.getUTCMonth() + 1)).slice(-2) + '-' + ('0' + d.getUTCDate()).slice(-2);
+  }
+  // 늦은 입력: 수업한 날의 다음 날을 넘겨서(이틀 뒤부터) 입력한 수업
+  function isLate(l) {
+    var c = String(l.createdAt || '').slice(0, 10);
+    return /^\d{4}-\d{2}-\d{2}$/.test(c) && c > addDays(l.date, 1);
+  }
+  // 스케줄표에는 있는데 아직 입력하지 않은 그날 수업. 건수로 먼저 보고(입력 건수가 스케줄 건수 이상이면 모두 입력한 것으로 봄), 이름으로 어느 수업인지 고릅니다.
+  function missingCards(entries, teacherName, date, dayLessons) {
+    var cards = scheduleChoices(entries, teacherName, date).filter(function (c) { return c.today; });
+    var miss = cards.length - dayLessons.length;
+    if (miss <= 0) return [];
+    var left = cards.filter(function (c) {
+      var label = c.names.length > 1 ? c.names.join(', ') : c.names[0];
+      return !dayLessons.some(function (l) {
+        var s0 = String(l.student || '').trim();
+        if (s0 && s0 === label) return true;
+        return c.names.some(function (n) { return (s0 + ' ' + String(l.memo || '')).indexOf(n) >= 0; });
+      });
+    });
+    return (left.length ? left : cards).slice(0, miss);
+  }
   function lineItem(l, opts) {
     var tags = [];
+    if (opts.showLate && isLate(l)) tags.push(h('span', { class: 'tag warn', text: '늦은 입력 ' + Number(l.createdAt.slice(5, 7)) + '/' + Number(l.createdAt.slice(8, 10)) }));
     if (l.needsReview && opts.showReview) tags.push(h('span', { class: 'tag warn', text: '확인 중' }));
     if (l.verified && opts.showVerified) tags.push(h('span', { class: 'tag ok', text: '확인됨' }));
     if (opts.disputed && opts.disputed[l.recordId]) tags.push(h('span', { class: 'tag bad', text: '이의 접수' }));
@@ -1112,8 +1153,35 @@ var PayRules = (function () {
     return wrap;
   }
 
+  // 최근 7일(어제까지) 스케줄표에 있는데 입력하지 않은 수업을 날짜별로 알려 줍니다.
+  function backlogCard(d) {
+    var card = h('div', { class: 'card stack backlog' }); card.hidden = true;
+    var today = d.form.today, dates = [], i;
+    for (i = 1; i <= 7; i++) dates.push(addDays(today, -i));
+    Promise.all([loadSchedule()].concat(dates.map(function (dt) { return teacherLessonsOn(d, dt); }))).then(function (res) {
+      var entries = res[0], rows = [], total = 0;
+      dates.forEach(function (dt, k) {
+        var ls = res[k + 1]; if (!ls) return;
+        var miss = missingCards(entries, S.session.name, dt, ls.filter(function (l) { return l.date === dt; }));
+        if (miss.length) { total += miss.length; rows.push({ date: dt, miss: miss }); }
+      });
+      if (!total) return;
+      card.hidden = false;
+      card.appendChild(h('div', { class: 'row', style: 'justify-content:space-between;align-items:baseline' },
+        h('b', { text: '아직 입력하지 않은 수업 ' + total + '건' }), h('span', { class: 'tiny muted', text: '최근 7일 · 스케줄표 기준' })));
+      rows.forEach(function (r) {
+        card.appendChild(h('button', { class: 'dayrow', type: 'button', onclick: function () { S.entryDate = r.date; render(); window.scrollTo(0, 0); } },
+          h('span', { class: 'daytime', text: dateLabel(r.date) }),
+          h('span', { class: 'dayname', text: r.miss.map(function (c) { return c.names.join(', '); }).join(' / ') }),
+          h('span', { class: 'daytag todo', text: r.miss.length + '건' })));
+      });
+      card.appendChild(h('p', { class: 'tiny muted', text: '날짜를 누르면 그날 수업 목록이 열립니다. 결강·취소된 수업도 그 결과로 넣어 주세요.' }));
+    }).catch(function () {});
+    return card;
+  }
   function teacherEntry() {
     var d = S.t, box = h('div', { class: 'stack' });
+    box.appendChild(backlogCard(d));
     box.appendChild(h('div', { class: 'card stack' },
       h('h2', { text: '방금 한 수업 기록하기' }),
       lessonForm({
@@ -1286,6 +1354,7 @@ var PayRules = (function () {
   function loadAdmin() {
     var a = S.a || (S.a = {}), tab = S.tab || 'overview', p;
     a.err = '';
+    if (tab === 'overview') a.missing = null;
     if (tab === 'overview') p = api('admin.overview', a.period ? { period: a.period } : {}).then(function (d) { a.overview = d; a.period = d.period.key; });
     else if (tab === 'detail') p = api('admin.lessons', { period: a.period, acctId: a.acctId }).then(function (d) { a.detail = d; });
     else if (tab === 'disputes') p = api('admin.disputes', { all: !!a.allDisputes }).then(function (d) { a.disputes = d.disputes; });
@@ -1391,6 +1460,47 @@ var PayRules = (function () {
     return wrap;
   }
 
+  // 미입력 현황: 최근 7일(어제까지) 스케줄표에 있는데 수업체크에 없는 수업을 선생님별로 보여 주고, 안내 문구를 복사할 수 있게 합니다.
+  function missingBoard() {
+    var card = h('div', { class: 'card stack' }, h('div', { class: 'row', style: 'justify-content:space-between;align-items:baseline' },
+      h('h2', { text: '미입력 현황' }), h('span', { class: 'tiny muted', text: '최근 7일 · 스케줄표 기준' })));
+    var body = h('p', { class: 'small muted', text: '확인하는 중…' }); card.appendChild(body);
+    var p = S.a.missing || (S.a.missing = Promise.resolve().then(function () {
+      return api('admin.entered', { from: addDays(todayLocal(), -8), to: todayLocal() }).then(function (r) { return loadSchedule().then(function (entries) { return { r: r, entries: entries }; }); });
+    }));
+    p.then(function (x) {
+      var today = x.r.today, list = [], total = 0, i;
+      x.r.teachers.forEach(function (t) {
+        var days = [];
+        for (i = 7; i >= 1; i--) {
+          var dt = addDays(today, -i);
+          var ls = x.r.rows.filter(function (l) { return l.acctId === t.id && l.date === dt; });
+          var miss = missingCards(x.entries, t.name, dt, ls);
+          if (miss.length) { days.push({ date: dt, miss: miss }); total += miss.length; }
+        }
+        if (days.length) list.push({ name: t.name, days: days });
+      });
+      card.removeChild(body);
+      if (!total) { card.appendChild(h('p', { class: 'small', text: '최근 7일 동안 빠진 수업이 없습니다.' })); return; }
+      card.appendChild(h('p', { class: 'small', text: '스케줄표에는 있는데 아직 입력되지 않은 수업이 ' + total + '건 있습니다.' }));
+      var lines = [];
+      list.forEach(function (t) {
+        var txt = t.days.map(function (dd) { return dateLabel(dd.date) + ' ' + dd.miss.map(function (c) { return c.names.join(', '); }).join(' / '); });
+        lines.push(t.name + ' 선생님: ' + txt.join(' · '));
+        card.appendChild(h('div', { class: 'stack', style: 'gap:2px' }, h('b', { class: 'small', text: t.name + ' · ' + t.days.reduce(function (a, dd) { return a + dd.miss.length; }, 0) + '건' }),
+          t.days.map(function (dd) { return h('span', { class: 'small muted', text: dateLabel(dd.date) + ' · ' + dd.miss.map(function (c) { return c.time + ' ' + c.names.join(', '); }).join(' / ') }); })));
+      });
+      var msg = '[수업체크 미입력 안내]\n아래 수업이 아직 수업체크에 입력되지 않았습니다. 오늘 중으로 입력 부탁드립니다.\n\n' + lines.join('\n') +
+        '\n\n결강·취소된 수업도 그 결과(사전취소·당일결강)로 넣어 주셔야 합니다.';
+      card.appendChild(h('button', { class: 'btn block', type: 'button', onclick: function () { copyText(msg, '안내 문구를 복사했어요. 카톡에 붙여 넣으세요.'); } }, '안내 문구 복사'));
+      card.appendChild(h('p', { class: 'tiny muted', text: '스케줄표에 적힌 수업 기준입니다. 스케줄표에 없는 변경은 반영되지 않습니다.' }));
+    }).catch(function () { body.textContent = '미입력 현황을 불러오지 못했습니다.'; });
+    return card;
+  }
+  function todayLocal() {
+    var d = new Date(Date.now() + 9 * 3600000);
+    return d.getUTCFullYear() + '-' + ('0' + (d.getUTCMonth() + 1)).slice(-2) + '-' + ('0' + d.getUTCDate()).slice(-2);
+  }
   function adminOverview() {
     var a = S.a, d = a.overview, per = d.period, staff = isStaff(), tax = !staff && d.settings.withholdingRate > 0, box = h('div', { class: 'stack' });
     box.appendChild(h('div', { class: 'row' },
@@ -1409,6 +1519,8 @@ var PayRules = (function () {
     if (d.sum.missing) alerts.push('수업별 급여가 없는 수업이 ' + d.sum.missing + '건 있습니다. [수업별 급여] 탭에서 입력해 주세요.');
     if (d.sum.review) alerts.push((staff ? '확인이 필요한 수업(결강·보강)이 ' : '원장님 확인이 필요한 수업(결강·보강)이 ') + d.sum.review + '건 있습니다.');
     if (alerts.length && !per.closed) box.appendChild(h('div', { class: 'note stack' }, alerts.map(function (t) { return h('div', { text: '• ' + t }); })));
+
+    box.appendChild(missingBoard());
 
     var head = staff ? ['선생님', '수업'] : ['선생님', '수업', '지급액'];
     if (tax) head = head.concat(['실지급']);
@@ -1544,7 +1656,7 @@ var PayRules = (function () {
       } }, '확인필요 ' + pending.length + '건 모두 확인'));
     }
     box.appendChild(tools);
-    if (d.lessons.length) box.appendChild(h('div', { class: 'card' }, groupedLessons(d.lessons, { showReview: true, showVerified: true, showLogMissing: true, noMoney: staff, onTap: function (l) { adminLessonSheet(l, d); } })));
+    if (d.lessons.length) box.appendChild(h('div', { class: 'card' }, groupedLessons(d.lessons, { showReview: true, showVerified: true, showLogMissing: true, showLate: true, noMoney: staff, onTap: function (l) { adminLessonSheet(l, d); } })));
     else box.appendChild(h('div', { class: 'card muted', text: '이 기간에 입력된 수업이 없습니다.' }));
     return box;
   }
