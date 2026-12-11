@@ -1360,7 +1360,7 @@ var PayRules = (function () {
     else if (tab === 'disputes') p = api('admin.disputes', { all: !!a.allDisputes }).then(function (d) { a.disputes = d.disputes; });
     else if (tab === 'teachers') p = api('admin.teachers').then(function (d) { a.accounts = d.accounts; a.groups = d.groups; });
     else if (tab === 'rates') p = api('admin.rates').then(function (d) { a.rates = d; });
-    else if (tab === 'settings') p = api('admin.settings').then(function (d) { a.settings = d.settings; });
+    else if (tab === 'settings') p = Promise.all([api('admin.settings'), api('admin.regulars')]).then(function (r) { a.settings = r[0].settings; a.regulars = r[1].regulars; });
     else if (tab === 'rosters') p = api('admin.rosters').then(function (d) { a.rosters = d; });
     else p = Promise.resolve();
     // 이의 배지는 어느 탭에서든 최신으로 유지
@@ -1577,7 +1577,7 @@ var PayRules = (function () {
       body.textContent = '';
       if (r.sensitive) {
         var warns = [];
-        if (r.missingInfo && r.missingInfo.length) warns.push('은행·계좌·주민번호가 비어 있는 선생님: ' + r.missingInfo.join(', ') + ' → [선생님] 탭에서 입력해 주세요.');
+        if (r.missingInfo && r.missingInfo.length) warns.push('은행·계좌·주민번호(정규직은 세후 지급액도)가 비어 있는 사람: ' + r.missingInfo.join(', ') + ' → 선생님은 [선생님] 탭, 정규직은 [설정] 탭에서 입력해 주세요.');
         if (r.missingRate && r.missingRate.length) warns.push('수업별 급여가 없는 수업이 있는 선생님: ' + r.missingRate.join(', '));
         if (warns.length) body.appendChild(h('div', { class: 'note stack' }, warns.map(function (t) { return h('div', { text: '• ' + t }); })));
         body.appendChild(h('p', { class: 'tiny muted', text: '아래 미리보기는 번호를 가려서 보여 줍니다. 내려받는 파일에는 전체 번호가 들어 있어요.' }));
@@ -2002,9 +2002,52 @@ var PayRules = (function () {
       field('원천징수율 (%) — 0이면 표시하지 않음', tax),
       h('p', { class: 'tiny muted', text: '프리랜서 사업소득 3.3%를 적용하려면 3.3을 입력하세요. 세무사님과 상의해 정해 주세요.' }),
       err, save));
+    var regs = a.regulars || [], rl = h('div', { class: 'stack' });
+    if (!regs.length) rl.appendChild(h('p', { class: 'small muted', text: '아직 없습니다. 추가하면 급여이체표 맨 위 "정규직" 묶음에 들어갑니다.' }));
+    regs.forEach(function (g) {
+      var lack = [];
+      if (!g.bank) lack.push('은행'); if (!g.hasAcct) lack.push('계좌'); if (!g.hasRrn) lack.push('주민번호'); if (!g.net) lack.push('금액');
+      rl.appendChild(h('div', { class: 'row regrow' },
+        h('div', { class: 'grow' }, h('strong', { text: g.name }), h('div', { class: 'tiny muted', text: (g.bank || '은행 없음') + (g.hasAcct ? ' ····' + g.acctLast4 : '') + ' · 세후 ' + won(g.net) + (lack.length ? ' · 비어 있음: ' + lack.join(', ') : '') })),
+        h('button', { class: 'btn small', type: 'button', onclick: function () { regularSheet(g); } }, '수정')));
+    });
+    box.appendChild(h('div', { class: 'card stack' }, h('h2', { text: '정규직 (급여이체표 맨 위)' }),
+      h('p', { class: 'tiny muted', text: '여기 적은 사람은 급여이체표의 "정규직" 묶음에 "세후"와 실지급액으로 들어가고, 맨 아래 실지급액 합계에 더해집니다. 금액이 바뀌면 여기서 고쳐 주세요.' }),
+      rl, h('button', { class: 'btn block', type: 'button', onclick: function () { regularSheet(null); } }, '+ 정규직 추가')));
     box.appendChild(h('div', { class: 'card stack' }, h('h2', { text: '데이터 보관' }),
       h('p', { class: 'small', text: '모든 기록은 구글 시트에 쌓이고, 매일 새벽 자동 백업(최근 14개)이 만들어집니다. 마감한 달의 표를 세무사님께 보낸 뒤, 시트의 오래된 기록은 직접 지우셔도 됩니다.' })));
     return box;
+  }
+
+  function regularSheet(g) {
+    var x = g || { id: '', name: '', bank: '', acctLast4: '', hasAcct: false, hasRrn: false, net: 0 }, err = errBox(), sh;
+    var name = h('input', { type: 'text', maxlength: '20', autocomplete: 'off', 'aria-label': '이름' }); name.value = x.name;
+    var bank = h('input', { type: 'text', maxlength: '30', placeholder: '예) 국민은행', autocomplete: 'off', 'aria-label': '은행' }); bank.value = x.bank;
+    var acct = h('input', { type: 'text', inputmode: 'numeric', autocomplete: 'off', placeholder: x.hasAcct ? '등록됨 (····' + x.acctLast4 + ') — 바꿀 때만 입력' : '계좌번호 (숫자와 -)', 'aria-label': '계좌번호' });
+    var rrn = h('input', { type: 'password', inputmode: 'numeric', autocomplete: 'off', placeholder: x.hasRrn ? '등록됨 — 바꿀 때만 입력' : '주민번호 13자리', 'aria-label': '주민번호' });
+    rrn.addEventListener('input', function () {
+      var d = rrn.value.replace(/\D/g, '').slice(0, 13);
+      rrn.value = d.length > 6 ? d.slice(0, 6) + '-' + d.slice(6) : d;
+    });
+    var net = h('input', { type: 'text', inputmode: 'numeric', autocomplete: 'off', placeholder: '예) 2,500,000', 'aria-label': '세후 지급액' }); net.value = x.net ? Number(x.net).toLocaleString('ko-KR') : '';
+    net.addEventListener('input', function () { var d = net.value.replace(/\D/g, '').slice(0, 9); net.value = d ? Number(d).toLocaleString('ko-KR') : ''; });
+    var save = h('button', { class: 'btn primary block', type: 'button' }, '저장');
+    save.addEventListener('click', function () {
+      showErr(err, '');
+      var p = { id: x.id, name: name.value, bank: bank.value, net: Number(net.value.replace(/\D/g, '') || 0) };
+      if (acct.value.trim()) p.acct = acct.value;
+      if (rrn.value.trim()) p.rrn = rrn.value;
+      busyBtn(save, function () { return api('admin.saveRegular', p).then(function () { sh.close(); toast('저장했어요.'); loadAdmin(); }); }).catch(function (e) { showErr(err, errText(e)); });
+    });
+    var del = h('button', { class: 'btn small danger', type: 'button' }, '이 사람 빼기'), armed = false;
+    del.addEventListener('click', function () {
+      if (!armed) { armed = true; del.textContent = '한 번 더 누르면 급여이체표에서 빠집니다'; return; }
+      busyBtn(del, function () { return api('admin.deleteRegular', { id: x.id }).then(function () { sh.close(); toast('뺐어요.'); loadAdmin(); }); }).catch(function (e) { showErr(err, errText(e)); });
+    });
+    sh = openSheet(g ? g.name + ' (정규직)' : '정규직 추가', h('div', { class: 'stack' },
+      field('이름', name), field('은행', bank), field('계좌번호', acct), field('주민번호', rrn), field('세후 지급액 (원) — 매달 실제로 보내는 금액', net),
+      h('p', { class: 'tiny muted', text: '번호는 암호로 저장되고, 이 화면에는 다시 나타나지 않습니다. 급여이체표 파일에만 들어갑니다.' }),
+      err, save, g ? del : null));
   }
 
   // ===== 그리기 =====
