@@ -2019,6 +2019,25 @@ var PayRules = (function () {
     box.appendChild(h('div', { class: 'card stack' }, h('h2', { text: '정규직 (급여이체표 맨 위)' }),
       h('p', { class: 'tiny muted', text: '여기 적은 사람은 급여이체표의 "정규직" 묶음에 "세후"와 실지급액으로 들어가고, 맨 아래 실지급액 합계에 더해집니다. 금액이 바뀌면 여기서 고쳐 주세요.' }),
       rl, h('button', { class: 'btn block', type: 'button', onclick: function () { regularSheet(null); } }, '+ 정규직 추가')));
+    var nOut = h('div', { class: 'pre', hidden: true }), nErr = errBox(), nInfo = h('p', { class: 'tiny muted', hidden: true });
+    var nPrev = h('button', { class: 'btn grow', type: 'button' }, '지금 기준으로 미리보기');
+    var nSend = h('button', { class: 'btn grow', type: 'button' }, '지금 슬랙으로 보내 보기');
+    nPrev.addEventListener('click', function () {
+      showErr(nErr, '');
+      busyBtn(nPrev, function () {
+        return loadSchedule().then(function (entries) { return api('admin.nightPreview', { schedule: entries }); }).then(function (r) {
+          nOut.hidden = false; nOut.textContent = r.text.replace(/[*_]/g, '');
+          nInfo.hidden = false; nInfo.textContent = r.lastSent ? '마지막으로 자동 발송한 날: ' + r.lastSent : '아직 자동 발송한 적이 없습니다.';
+        });
+      }).catch(function (e) { showErr(nErr, errText(e)); });
+    });
+    nSend.addEventListener('click', function () {
+      showErr(nErr, '');
+      busyBtn(nSend, function () { return api('admin.nightSend', {}).then(function () { toast('슬랙 업무톡으로 보냈어요.'); }); }).catch(function (e) { showErr(nErr, e.code === 'unknown_action' ? '연습 화면에서는 슬랙으로 보내지 않습니다.' : errText(e)); });
+    });
+    box.appendChild(h('div', { class: 'card stack' }, h('h2', { text: '매일 밤 11시 슬랙 점검' }),
+      h('p', { class: 'tiny muted', text: '월~토 밤 11시에 그날 수업체크를 스케줄표와 비교해서, 입력 안 된 수업·당일결강·보강 확인이 필요한 수업 등을 슬랙 업무톡으로 보냅니다. 금액은 넣지 않습니다.' }),
+      h('div', { class: 'row' }, nPrev, nSend), nErr, nOut, nInfo));
     box.appendChild(h('div', { class: 'card stack' }, h('h2', { text: '데이터 보관' }),
       h('p', { class: 'small', text: '모든 기록은 구글 시트에 쌓이고, 매일 새벽 자동 백업(최근 14개)이 만들어집니다. 마감한 달의 표를 세무사님께 보낸 뒤, 시트의 오래된 기록은 직접 지우셔도 됩니다.' })));
     return box;
