@@ -987,6 +987,7 @@ var PayRules = (function () {
     var logCount = h('span', { class: 'tiny muted' });
     var logIn = h('textarea', { maxlength: '1000', rows: '4', placeholder: '오늘 수업한 내용을 간단히 적어 주세요.\n예) 발성 연습, 과제 곡 1절 · 다음 시간 숙제: 2절 가사 외우기', 'aria-label': '수업 일지' });
     logIn.value = st.log;
+    var logLabel = h('span', { class: 'small muted', text: '수업 일지 (그날 수업 내용)' });
     function showLogCount() { logCount.textContent = st.log.length ? st.log.length + ' / 1000자' : ''; }
     logIn.addEventListener('input', function () { st.log = logIn.value; showLogCount(); });
     showLogCount();
@@ -1048,6 +1049,10 @@ var PayRules = (function () {
           return showErr(err, warns.join(' ') + ' 맞으면 [' + (o.submitLabel || '저장하기') + ']를 한 번 더 눌러 주세요.');
         }
       }
+      if (!isMgr() && (st.status === '진행' || st.status === '보강수업') && st.log.replace(/\s/g, '').length < 10) {
+        logIn.focus();
+        return showErr(err, '수업 일지를 적어 주세요. 수업을 한 날은 일지를 10글자 이상 적어야 저장됩니다.');
+      }
       var p = { date: st.date, typeId: st.typeId, status: st.status, memo: st.memo, student: st.student.trim(), log: st.log };
       if (many) { p.present = pres; p.absent = absentList(); }
       if (t.mode === 'tiered') p.headcount = effHc();
@@ -1072,7 +1077,7 @@ var PayRules = (function () {
     root.appendChild(bandInfo);
     root.appendChild(h('div', { class: 'stack' }, h('div', { class: 'small muted', text: '수업 결과' }), h('div', { class: 'statuses' }, statusBtns), noteEl));
     root.appendChild(amountEl);
-    root.appendChild(h('div', { class: 'stack' }, h('div', { class: 'row', style: 'justify-content:space-between' }, h('span', { class: 'small muted', text: '수업 일지 (그날 수업 내용)' }), logCount), logIn));
+    root.appendChild(h('div', { class: 'stack' }, h('div', { class: 'row', style: 'justify-content:space-between' }, logLabel, logCount), logIn));
     root.appendChild(field('메모 (선택) · 결강 사유 등', memoIn));
     root.appendChild(err);
     root.appendChild(save);
