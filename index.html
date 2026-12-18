@@ -790,6 +790,36 @@ var PayRules = (function () {
     return out;
   }
 
+  function classKey(value) {
+    return String(value || '').normalize('NFC').replace(/\s+/g, '');
+  }
+  function cardKey(c) { return classKey(c.names.join(', ')); }
+  function rosterFor(c, rosters) {
+    if (c.names.length !== 1) return null;
+    var hits = (rosters || []).filter(function (r) { return classKey(r.name) === cardKey(c); });
+    return hits.length === 1 && hits[0].students && hits[0].students.length ? hits[0] : null;
+  }
+  // 시간 없는 과거 기록은 건수만 표시한다. 출석 인원이나 저장 순서로 시간을 추정하지 않는다.
+  function slotState(c, cards, lessons) {
+    var key = cardKey(c);
+    var slots = cards.filter(function (x) { return x.today && cardKey(x) === key; });
+    var timed = Object.create(null), untimed = 0, conflict = false;
+    lessons.forEach(function (l) {
+      if (classKey(l.student || l.memo) !== key) return;
+      var tag = String(l.memo || '').match(/\[수업시간 (\d{1,2}:\d{2})\]$/);
+      if (!tag) { untimed++; return; }
+      var time = tag[1];
+      if (timed[time] || !slots.some(function (x) { return x.time === time; })) conflict = true;
+      timed[time] = true;
+    });
+    var n = untimed + Object.keys(timed).length;
+    if (conflict || n > slots.length) return '중복·시간 확인';
+    if (timed[c.time]) return 'done';
+    if (!untimed) return 'todo';
+    if (slots.length === 1) return 'done';
+    return n + '/' + slots.length + '건 입력 · 시간 확인';
+  }
+
   function lessonForm(o) {
     var f = o.form, L = o.lesson || null, admin = !!o.admin, noMoney = !!o.noMoney;
     var st = { date: L ? L.date : ((o.dayList && S.entryDate && S.entryDate <= f.today) ? S.entryDate : f.today), typeId: L ? L.typeId : '', status: L ? L.status : '', hc: (L && L.headcount) ? L.headcount : 0, memo: L ? L.memo : '', student: L ? (L.student || '') : '', log: L ? (L.log || '') : '',
@@ -926,7 +956,11 @@ var PayRules = (function () {
       if (v === 'direct') { st.pick = 'direct'; st.student = ''; studentIn.value = ''; }
       else if (v.charAt(0) === 's') {
         var c = choices[+v.slice(1)];
-        if (c.names.length > 1) { st.pick = 'many'; st.names = c.names.slice(); st.student = c.names.join(', '); c.names.forEach(function (n) { st.checked[n] = true; }); }
+        var linked = rosterFor(c, f.rosters);
+        if (linked) {
+          st.pick = 'many'; st.names = linked.students.slice(); st.student = linked.name;
+          st.names.forEach(function (n) { st.checked[n] = true; });
+        } else if (c.names.length > 1) { st.pick = 'many'; st.names = c.names.slice(); st.student = c.names.join(', '); c.names.forEach(function (n) { st.checked[n] = true; }); }
         else { st.pick = 'one'; st.student = c.names[0]; studentIn.value = st.student; }
       } else if (v.charAt(0) === 'r') {
         var r = null; f.rosters.forEach(function (x) { if ('r' + x.id === v) r = x; });
@@ -957,14 +991,7 @@ var PayRules = (function () {
     var dayLessons = null;
     function doneState(c) {
       if (!dayLessons) return 'unknown';
-      var label = choiceLabel(c);
-      var hit = dayLessons.some(function (l) {
-        if (l.date !== st.date) return false;
-        var s0 = String(l.student || '').trim();
-        if (s0) return s0 === label;
-        return c.names.some(function (n) { return String(l.memo || '').indexOf(n) >= 0; });
-      });
-      return hit ? 'done' : 'todo';
+      return slotState(c, choices, dayLessons.filter(function (l) { return l.date === st.date; }));
     }
     function drawDay() {
       if (!o.dayList) return;
@@ -986,7 +1013,7 @@ var PayRules = (function () {
           onclick: function () { applyPick('s' + x.i); if (typeSel.scrollIntoView) typeSel.scrollIntoView({ block: 'center', behavior: 'smooth' }); } },
           h('span', { class: 'daytime', text: x.c.time }),
           h('span', { class: 'dayname', text: x.c.names.join(', ') + (x.c.names.length > 1 ? ' (' + x.c.names.length + '명)' : '') }),
-          ds === 'done' ? h('span', { class: 'daytag done', text: '입력 완료 ✓' }) : (ds === 'todo' ? h('span', { class: 'daytag todo', text: '미입력' }) : null)));
+          ds === 'done' ? h('span', { class: 'daytag done', text: '입력 완료 ✓' }) : (ds === 'todo' ? h('span', { class: 'daytag todo', text: '미입력' }) : (ds === 'unknown' ? null : h('span', { class: 'daytag todo', text: ds })))));
       });
       dayBox.appendChild(list);
       dayBox.appendChild(h('p', { class: 'tiny muted', text: '수업을 누르면 학생이 채워집니다. 수업 종류와 결과는 직접 골라 주세요.' }));
@@ -1046,11 +1073,11 @@ var PayRules = (function () {
       if (t.mode === 'tiered' && !(effHc() >= 1)) return showErr(err, many ? '온 학생을 체크해 주세요.' : '출석 인원을 입력해 주세요.');
       if (o.dayList) {
         var warns = [], stu = st.student.trim();
-        if (dayLessons && dayLessons.some(function (l) { return l.date === st.date && String(l.student || '').trim() === stu; }))
+        if (dayLessons && dayLessons.some(function (l) { return l.date === st.date && classKey(l.student) === classKey(stu); }))
           warns.push(dateLabel(st.date) + '에 ' + stu + ' 수업이 이미 입력되어 있습니다. 같은 수업을 두 번 넣는 것이 아닌지 확인해 주세요.');
         var picked = null; choices.forEach(function (c) { if (st.sel && choiceKey(c) === st.sel) picked = c; });
         if (picked && !picked.today) warns.push(stu + ' 수업은 스케줄표에서 ' + picked.day + '요일 수업입니다. ' + dateLabel(st.date) + '에 한 보강·변경 수업이 맞는지 확인해 주세요.');
-        var ackKey = st.date + '|' + stu + '|' + st.typeId + '|' + st.status;
+        var ackKey = st.sel + '|' + st.date + '|' + stu + '|' + st.typeId + '|' + st.status;
         if (warns.length && st.ack !== ackKey) {
           st.ack = ackKey;
           return showErr(err, warns.join(' ') + ' 맞으면 [' + (o.submitLabel || '저장하기') + ']를 한 번 더 눌러 주세요.');
@@ -1061,6 +1088,15 @@ var PayRules = (function () {
         return showErr(err, '수업 일지를 적어 주세요. 수업을 한 날은 일지를 10글자 이상 적어야 저장됩니다.');
       }
       var p = { date: st.date, typeId: st.typeId, status: st.status, memo: st.memo, student: st.student.trim(), log: st.log };
+      if (!L && st.sel && many) {
+        var slot = choices.find(function (x) { return x.today && choiceKey(x) === st.sel; });
+        if (slot && /^\d{1,2}:\d{2}$/.test(slot.time) && choices.filter(function (x) {
+          return x.today && cardKey(x) === cardKey(slot);
+        }).length > 1) {
+          p.memo = (p.memo ? p.memo + ' ' : '') + '[수업시간 ' + slot.time + ']';
+          if (p.memo.length > 100) return showErr(err, '수업시간을 함께 저장할 수 있도록 메모를 ' + (p.memo.length - 100) + '자 줄여 주세요.');
+        }
+      }
       if (many) { p.present = pres; p.absent = absentList(); }
       if (t.mode === 'tiered') p.headcount = effHc();
       if (L) p.recordId = L.recordId; else { if (!clientId) clientId = uid(); p.clientId = clientId; }
@@ -1121,11 +1157,26 @@ var PayRules = (function () {
       var label = c.names.length > 1 ? c.names.join(', ') : c.names[0];
       return !dayLessons.some(function (l) {
         var s0 = String(l.student || '').trim();
-        if (s0 && s0 === label) return true;
+        if (s0 && classKey(s0) === classKey(label)) return true;
         return c.names.some(function (n) { return (s0 + ' ' + String(l.memo || '')).indexOf(n) >= 0; });
       });
     });
     // 이름이 모두 맞아떨어지면 빠진 수업이 없는 것으로 봅니다(같은 학생 카드가 하루에 여러 개여도 잘못 세지 않음).
+    var seenKeys = Object.create(null);
+    cards.forEach(function (c) {
+      var k = cardKey(c);
+      if (seenKeys[k]) return;
+      seenKeys[k] = true;
+      var same = cards.filter(function (x) { return cardKey(x) === k; });
+      if (same.length < 2) return;
+      var count = dayLessons.filter(function (l) { return classKey(l.student || l.memo) === k; }).length;
+      if (!count || count >= same.length) return;
+      left = left.filter(function (x) { return cardKey(x) !== k; });
+      var open = same.filter(function (x) { return slotState(x, cards, dayLessons) === 'todo'; });
+      for (var i = 0; i < same.length - count; i++) {
+        left.push({ names: [c.names.join(', ') + (open[i] ? ' ' + open[i].time : ' (시간 확인)')] });
+      }
+    });
     return left.slice(0, miss);
   }
   function lineItem(l, opts) {
